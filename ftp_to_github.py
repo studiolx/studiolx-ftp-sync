@@ -56,6 +56,9 @@ VENDORS = [
         'search_dirs': ['/', '/FTP_Files'],
         'repo_path': 'inventory/eglo.csv',
         'convert_excel': True,
+        # EGLO's file is tab-separated with no header row:
+        # item no, UPC, description, qty available, (2nd qty, always 0), (blank)
+        'tsv_headers': ['SKU', 'UPC', 'Description', 'Quantity', 'Quantity2', 'Extra'],
     },
     {
         'name': 'Nourison',
@@ -231,6 +234,19 @@ def main():
             if vendor.get('convert_excel') and got_path.lower().endswith(('.xlsx', '.xlsm')):
                 print(f'  Converting Excel to CSV...')
                 file_bytes = excel_to_csv(file_bytes, got_path)
+
+            # Headerless tab-separated file → normal CSV with a header row
+            if vendor.get('tsv_headers'):
+                text = file_bytes.decode('utf-8', errors='replace')
+                if '\t' in text.split('\n', 1)[0]:
+                    print('  Converting tab-separated file to CSV with headers...')
+                    out = io.StringIO()
+                    w = csv.writer(out)
+                    w.writerow(vendor['tsv_headers'])
+                    for line in text.splitlines():
+                        if line.strip():
+                            w.writerow([c.strip() for c in line.split('\t')])
+                    file_bytes = out.getvalue().encode('utf-8')
 
             # Commit to GitHub repo
             commit_msg = f'inventory: update {vendor["name"]} — {datetime.utcnow().strftime("%Y-%m-%d %H:%M UTC")}'
