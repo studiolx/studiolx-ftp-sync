@@ -43,16 +43,20 @@ VENDORS = [
         'ftp_path': '/SW Inventory Feed_Private Dealer.csv',
         'repo_path': 'inventory/swcorp.csv',  # path in the GitHub repo
     },
-    # Add Eglo and Nourison here when credentials are available:
-    # {
-    #     'name': 'Eglo',
-    #     'ftp_host': '',
-    #     'ftp_port': 21,
-    #     'ftp_user': '',
-    #     'ftp_pass': os.environ.get('FTP_EGLO_PASS', ''),
-    #     'ftp_path': '/inventory.csv',
-    #     'repo_path': 'inventory/eglo.csv',
-    # },
+    {
+        # EGLO USA / Thesis — login from James Graff, Dec 16 2026. Password lives in the
+        # GitHub secret FTP_EGLO_PASS. The exact file name isn't known, so the script
+        # searches these folders for the newest inventory/stock file.
+        'name': 'Eglo (Thesis)',
+        'ftp_host': 'support.eglo.com',
+        'ftp_port': 21,
+        'ftp_user': 'eglo.usa.ro',
+        'ftp_pass': os.environ.get('FTP_EGLO_PASS', ''),
+        'ftp_path': '',
+        'search_dirs': ['/', '/FTP_Files'],
+        'repo_path': 'inventory/eglo.csv',
+        'convert_excel': True,
+    },
     {
         'name': 'Nourison',
         'ftp_host': 'b2b.nourison.net',
@@ -123,8 +127,42 @@ def commit_file(repo_path, content_bytes, commit_message):
 
 # ── FTP DOWNLOAD ──────────────────────────────────────────────────────────────
 
-def download_from_ftp(host, port, user, password, remote_path, use_tls=False, list_files=False):
-    """Connect to FTP/FTPS server and download a file. Returns bytes."""
+INVENTORY_WORDS = ('inventory', 'inv', 'stock', 'avail')
+DATA_EXTS = ('.csv', '.xlsx', '.xls', '.txt')
+
+
+def find_newest_inventory_file(ftp, search_dirs):
+    """Look through the given folders for inventory-like data files and return
+    the path of the most recently modified one."""
+    found = []
+    for d in search_dirs:
+        try:
+            names = ftp.nlst(d)
+        except ftplib.all_errors as e:
+            print(f'  (could not list {d}: {e})')
+            continue
+        print(f'  Folder {d}: {len(names)} entries')
+        for n in names:
+            path = n if n.startswith('/') else (d.rstrip('/') + '/' + n)
+            base = path.rsplit('/', 1)[-1]
+            print(f'    {base}')
+            low = base.lower()
+            if not low.endswith(DATA_EXTS) or not any(w in low for w in INVENTORY_WORDS):
+                continue
+            try:
+                stamp = ftp.voidcmd(f'MDTM {path}')[4:].strip()
+            except ftplib.all_errors:
+                stamp = ''
+            found.append((stamp, path))
+    if not found:
+        raise Exception('No inventory file found in ' + ', '.join(search_dirs) + ' — see the listing above')
+    found.sort()
+    print(f'  Inventory files found: {[p for _, p in found]}')
+    return found[-1][1]
+
+
+def download_from_ftp(host, port, user, password, remote_path, use_tls=False, list_files=False, search_dirs=None):
+    """Connect to FTP/FTPS server and download a file. Returns (bytes, path)."""
     print(f'  Connecting to {"FTPS" if use_tls else "FTP"} {host}:{port} as {user}...')
     buf = io.BytesIO()
     ftp_class = ftplib.FTP_TLS if use_tls else ftplib.FTP
@@ -134,7 +172,9 @@ def download_from_ftp(host, port, user, password, remote_path, use_tls=False, li
         if use_tls:
             ftp.prot_p()  # Switch to secure data connection
         ftp.set_pasv(True)
-        if list_files or not remote_path:
+        if search_dirs and not remote_path:
+            remote_path = find_newest_inventory_file(ftp, search_dirs)
+        elif list_files or not remote_path:
             # List directory to find the inventory file
             files = []
             ftp.retrlines('LIST', files.append)
@@ -155,7 +195,7 @@ def download_from_ftp(host, port, user, password, remote_path, use_tls=False, li
         ftp.retrbinary(f'RETR {remote_path}', buf.write)
     size_kb = buf.tell() / 1024
     print(f'  Downloaded {size_kb:.1f} KB')
-    return buf.getvalue()
+    return buf.getvalue(), remote_path
 
 
 # ── MAIN ──────────────────────────────────────────────────────────────────────
@@ -170,9 +210,13 @@ def main():
 
     for vendor in VENDORS:
         print(f'── {vendor["name"]} ──')
+        if not vendor['ftp_pass']:
+            print('  ✗ SKIPPED: no password secret set for this vendor')
+            failed += 1
+            continue
         try:
             # Download from FTP
-            file_bytes = download_from_ftp(
+            file_bytes, got_path = download_from_ftp(
                 vendor['ftp_host'],
                 vendor['ftp_port'],
                 vendor['ftp_user'],
@@ -180,12 +224,13 @@ def main():
                 vendor['ftp_path'],
                 use_tls=vendor.get('use_tls', False),
                 list_files=vendor.get('list_files', False),
+                search_dirs=vendor.get('search_dirs'),
             )
 
             # Convert Excel to CSV if needed
-            if vendor.get('convert_excel') and not vendor['ftp_path'].endswith('.csv'):
+            if vendor.get('convert_excel') and got_path.lower().endswith(('.xlsx', '.xlsm')):
                 print(f'  Converting Excel to CSV...')
-                file_bytes = excel_to_csv(file_bytes, vendor['ftp_path'])
+                file_bytes = excel_to_csv(file_bytes, got_path)
 
             # Commit to GitHub repo
             commit_msg = f'inventory: update {vendor["name"]} — {datetime.utcnow().strftime("%Y-%m-%d %H:%M UTC")}'
