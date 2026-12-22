@@ -33,6 +33,56 @@ def excel_to_csv(file_bytes, filename):
         return file_bytes
 
 
+HEADER_PATTERNS = [  # target column -> regex for the vendor's own header name
+    ('SKU', r'product\s*code|item\s*(no|number|#)?$|^sku$|model'),
+    ('UPC', r'upc|ean|barcode'),
+    ('Description', r'desc'),
+    ('Quantity', r'^(?!.*future).*(avail|on\s*hand|stock|qty|quan)'),
+]
+
+
+def normalize_columns(file_bytes, headers):
+    """Return CSV bytes whose header row is `headers`.
+    - Headerless file (first row is data): columns are taken by position.
+    - File with its own header row: columns are mapped by name (HEADER_PATTERNS);
+      any column not recognised keeps its original name after the mapped ones."""
+    text = file_bytes.decode('utf-8-sig', errors='replace')
+    lines = [l for l in text.splitlines() if l.strip()]
+    if not lines:
+        return file_bytes
+    delim = '\t' if '\t' in lines[0] else ','
+    rows = list(csv.reader(lines, delimiter=delim))
+    first = [c.strip() for c in rows[0]]
+    has_header = len(first) > 1 and not any(ch.isdigit() for ch in first[1]) and any(c.isalpha() for c in first[1])
+    out = io.StringIO()
+    w = csv.writer(out)
+    if not has_header:
+        print(f'  Headerless {"tab" if delim == chr(9) else "comma"} file — adding headers by position')
+        w.writerow(headers)
+        for r in rows:
+            w.writerow([c.strip() for c in r])
+        return out.getvalue().encode('utf-8')
+    import re
+    idx, used = {}, set()
+    for target, pat in HEADER_PATTERNS:
+        for i, name in enumerate(first):
+            if i not in used and re.search(pat, name, re.I):
+                idx[target] = i
+                used.add(i)
+                break
+    missing = [t for t, _ in HEADER_PATTERNS if t not in idx and t in ('SKU', 'Quantity')]
+    if missing:
+        raise Exception(f'Could not find column(s) {missing} in vendor headers {first}')
+    order = [t for t, _ in HEADER_PATTERNS if t in idx]
+    rest = [i for i in range(len(first)) if i not in used]
+    print(f'  Vendor headers {first} -> mapped {dict((t, first[idx[t]]) for t in order)}')
+    w.writerow(order + [first[i] for i in rest])
+    for r in rows[1:]:
+        r = r + [''] * (len(first) - len(r))
+        w.writerow([r[idx[t]].strip() for t in order] + [r[i].strip() for i in rest])
+    return out.getvalue().encode('utf-8')
+
+
 VENDORS = [
     {
         'name': 'SW Corp (Anzzi / Spa World / Meditub)',
@@ -235,18 +285,11 @@ def main():
                 print(f'  Converting Excel to CSV...')
                 file_bytes = excel_to_csv(file_bytes, got_path)
 
-            # Headerless tab-separated file → normal CSV with a header row
+            # Normalize to a CSV with the fixed headers the inventory script expects
+            # (SKU, UPC, Description, Quantity, ...), whether the vendor sends a headerless
+            # tab-separated file or a CSV with its own header names.
             if vendor.get('tsv_headers'):
-                text = file_bytes.decode('utf-8', errors='replace')
-                if '\t' in text.split('\n', 1)[0]:
-                    print('  Converting tab-separated file to CSV with headers...')
-                    out = io.StringIO()
-                    w = csv.writer(out)
-                    w.writerow(vendor['tsv_headers'])
-                    for line in text.splitlines():
-                        if line.strip():
-                            w.writerow([c.strip() for c in line.split('\t')])
-                    file_bytes = out.getvalue().encode('utf-8')
+                file_bytes = normalize_columns(file_bytes, vendor['tsv_headers'])
 
             # Commit to GitHub repo
             commit_msg = f'inventory: update {vendor["name"]} — {datetime.utcnow().strftime("%Y-%m-%d %H:%M UTC")}'

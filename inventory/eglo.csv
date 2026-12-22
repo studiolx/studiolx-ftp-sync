@@ -1,4 +1,4 @@
-ProductCode,UPC,Description,Available stock quanity,future stock quanitity,future stock first availability date
+SKU,UPC,Description,Quantity,future stock quanitity,future stock first availability date
 200022A,9008606113460,Outdoor Wall Light 1x50W Black Matte,0,0,
 200023A,9008606113477,Outdoor Wall Light 2x50W Black,0,0,
 200028A,9008606113521,Outdoor Wall Light 1x50W Stainless Steel,0,0,
